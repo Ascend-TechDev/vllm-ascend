@@ -43,6 +43,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
 from vllm_ascend.quantization.mxfp8_fake_quant import (
+    add_mxfp8_activation_residual,
     ensure_mxfp8_linear_weight_fake_quantized,
     is_mxfp8_fake_quant_enabled,
     prepare_mxfp8_activation,
@@ -93,9 +94,7 @@ class AscendUnquantizedLinearMethod(UnquantizedLinearMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
         keep_nd_weight = _should_keep_nd_for_310p_weight(layer.weight.data)
-        fake_quant_enabled = is_mxfp8_fake_quant_enabled() and should_fake_quantize_layer(
-            getattr(layer, "prefix", "")
-        )
+        fake_quant_enabled = is_mxfp8_fake_quant_enabled() and should_fake_quantize_layer(getattr(layer, "prefix", ""))
         layer._mxfp8_fake_quant_enabled = fake_quant_enabled
         if fake_quant_enabled:
             logger.warning_once(
@@ -126,7 +125,9 @@ class AscendUnquantizedLinearMethod(UnquantizedLinearMethod):
             x, residual = prepare_mxfp8_activation(x)
         output = torch.ops.vllm.unquantized_gemm(x, layer.weight, bias)
         if residual is not None:
-            output = output + torch.ops.vllm.unquantized_gemm(residual, layer.weight, None)
+            output = add_mxfp8_activation_residual(
+                output, torch.ops.vllm.unquantized_gemm(residual, layer.weight, None)
+            )
         return output
 
 

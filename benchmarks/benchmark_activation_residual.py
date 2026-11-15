@@ -31,7 +31,7 @@ from vllm_ascend.quantization.mxfp8_fake_quant import (
 )
 
 
-def configure(enabled: bool, rotation: bool) -> None:
+def configure(enabled: bool, rotation: bool, alpha: float = 1.0) -> None:
     os.environ.update(
         VLLM_ASCEND_QAT_FAKE_QUANT="1",
         VLLM_ASCEND_QAT_FAKE_QUANT_MODE="w4a8_mxfp4",
@@ -48,6 +48,7 @@ def configure(enabled: bool, rotation: bool) -> None:
         VLLM_ASCEND_QAT_MXFP8_IGNORE_PATTERNS="[]",
         VLLM_ASCEND_QAT_MXFP8_FALLBACK_LAYERS="",
         VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP=str(enabled).lower(),
+        VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP_ALPHA=str(alpha),
     )
     initialize_mxfp8_fake_quant_config()
     warmup_mxfp8_rotation_matrix("npu")
@@ -90,7 +91,12 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, default=50)
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--rotation", action="store_true")
+    parser.add_argument(
+        "--alpha", type=float, default=1.0, help="Residual strength in [0, 1]; use 0.5 for half strength"
+    )
     args = parser.parse_args()
+    if not 0 <= args.alpha <= 1:
+        parser.error("alpha must be finite and in [0, 1]")
     if min(args.tokens, args.hidden, args.intermediate, args.experts, args.iterations) <= 0 or args.warmup < 0:
         parser.error("sizes, experts, and iterations must be positive; warmup must be non-negative")
     if args.hidden % 32 or args.intermediate % 32:
@@ -126,15 +132,19 @@ def main() -> None:
     )[0]
     rows = []
     for enabled in (False, True):
-        configure(enabled, args.rotation)
+        configure(enabled, args.rotation, args.alpha)
         for name, function in (("dense", dense), ("moe", moe)):
             rows.append(
                 {
                     "operator": name,
                     "activation_residual_fprop": enabled,
+                    "activation_residual_fprop_alpha": args.alpha,
                     **measure(function, args.warmup, args.iterations),
                 }
             )
+    # Keep the existing full-strength algebra check separate from the selected
+    # performance coefficient; partial compensation intentionally retains A error.
+    configure(True, args.rotation)
     expected_dense = torch.nn.functional.linear(_maybe_rotate(x), w)
     gate_up = torch_npu.npu_grouped_matmul(
         [_maybe_rotate(x)],
@@ -163,7 +173,7 @@ def main() -> None:
             {
                 "configuration": vars(args),
                 "measurements": rows,
-                "compensated_vs_A_times_Wq_relative_l2": errors,
+                "full_strength_vs_A_times_Wq_relative_l2": errors,
                 "scope": "operator fake quant only; no routing, TP, graph capture, or training",
             },
             indent=2,

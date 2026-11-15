@@ -74,6 +74,7 @@ class TestActivationResidualCPU(unittest.TestCase):
             "VLLM_ASCEND_QAT_MXFP8_IGNORE_PATTERNS": "[]",
             "VLLM_ASCEND_QAT_MXFP8_FALLBACK_LAYERS": "",
             "VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP": str(enabled).lower(),
+            "VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP_ALPHA": "1.0",
         }
         env.update(overrides)
         with patch.dict("os.environ", env):
@@ -83,7 +84,11 @@ class TestActivationResidualCPU(unittest.TestCase):
         return load_function(
             "vllm_ascend/ops/linear.py",
             "apply",
-            {"torch": torch, "prepare_mxfp8_activation": fake_quant.prepare_mxfp8_activation},
+            {
+                "torch": torch,
+                "prepare_mxfp8_activation": fake_quant.prepare_mxfp8_activation,
+                "add_mxfp8_activation_residual": fake_quant.add_mxfp8_activation_residual,
+            },
             "AscendUnquantizedLinearMethod",
         )
 
@@ -96,6 +101,62 @@ class TestActivationResidualCPU(unittest.TestCase):
         self.assertTrue(fake_quant.is_mxfp8_activation_residual_enabled())
         self.configure(False)
         self.assertFalse(fake_quant.get_mxfp8_fake_quant_config().activation_residual_fprop)
+
+    def test_invalid_alpha_is_rejected_before_runtime_changes(self):
+        original = self.configure()
+        for value in ("-0.1", "1.1", "nan", "inf", "false", "invalid"):
+            with self.subTest(alpha=value), self.assertRaises(ValueError):
+                self.configure(VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP_ALPHA=value)
+            self.assertEqual(fake_quant.get_mxfp8_fake_quant_config(), original)
+
+    def test_dense_alpha_scales_product_and_zero_skips_gemm(self):
+        activation, weight, bias = torch.randn(4, 32), torch.randn(8, 32), torch.randn(8)
+        layer = SimpleNamespace(weight=weight, _mxfp8_fake_quant_enabled=True)
+        for alpha in (0.0, 0.25, 0.5, 0.75, 1.0):
+            with self.subTest(alpha=alpha):
+                self.configure(VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP_ALPHA=str(alpha))
+                with patch.object(torch.ops.vllm, "unquantized_gemm", side_effect=F.linear, create=True) as gemm:
+                    result = self.dense_apply()(None, layer, activation, bias)
+                self.assertEqual(gemm.call_count, 1 if alpha == 0 else 2)
+                aq = fake_quant.fake_quant_mxfp8_activation(activation)
+                expected = F.linear((1 - alpha) * aq + alpha * activation, weight, bias)
+                torch.testing.assert_close(result, expected, rtol=2e-5, atol=2e-5)
+                self.assertEqual(fake_quant.get_mxfp8_fake_quant_config().activation_residual_fprop_alpha, alpha)
+
+    def test_moe_alpha_preserves_staged_nonlinearity_and_route_scaling(self):
+        x = torch.randn(3, 32) / 3
+        w1, w2 = torch.randn(3, 32, 64) / 4, torch.randn(3, 32, 32) / 4
+        groups, scales = torch.tensor([2, 0, 1]), torch.tensor([[0.3], [0.8], [0.6]])
+        for alpha in (0.0, 0.25, 0.5, 0.75, 1.0):
+            with self.subTest(alpha=alpha):
+                self.configure(VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP_ALPHA=str(alpha))
+                gmm = Mock(side_effect=cpu_grouped_matmul)
+                result, _ = self.moe_apply(gmm)(
+                    x,
+                    w1,
+                    w2,
+                    groups,
+                    topk_scales=scales,
+                    need_trans=False,
+                    fake_quant_enabled=True,
+                )
+                self.assertEqual(gmm.call_count, 2 if alpha == 0 else 4)
+                aq = fake_quant.fake_quant_mxfp8_activation(x)
+                gate, up = cpu_grouped_matmul(
+                    x=[(1 - alpha) * aq + alpha * x],
+                    weight=[w1],
+                    group_list=groups,
+                    group_list_type=1,
+                )[0].chunk(2, dim=-1)
+                middle = F.silu(gate) * up
+                mq = fake_quant.fake_quant_mxfp8_activation(middle)
+                expected = cpu_grouped_matmul(
+                    x=[((1 - alpha) * mq + alpha * middle) * scales],
+                    weight=[w2],
+                    group_list=groups,
+                    group_list_type=1,
+                )[0]
+                torch.testing.assert_close(result, expected, rtol=3e-5, atol=3e-5)
 
     def test_residual_is_full_and_uses_rotated_coordinates(self):
         for rotation in ("false", "true"):
@@ -196,6 +257,7 @@ class TestActivationResidualCPU(unittest.TestCase):
                 "torch_npu": npu,
                 "MoEActivation": activation,
                 "prepare_mxfp8_activation": fake_quant.prepare_mxfp8_activation,
+                "add_mxfp8_activation_residual": fake_quant.add_mxfp8_activation_residual,
             },
         )
 

@@ -30,6 +30,7 @@ from vllm_ascend.device.mxfp_compat import (
 from vllm_ascend.ops.activation import AscendSwigluOAIAndMul, AscendSwigluStepAndMul
 from vllm_ascend.ops.fused_moe.moe_runtime_args import MoEMlpComputeInput
 from vllm_ascend.quantization.mxfp8_fake_quant import (
+    add_mxfp8_activation_residual,
     prepare_mxfp8_activation,
 )
 from vllm_ascend.quantization.mxfp8_rotation import (
@@ -530,15 +531,18 @@ def unquant_apply_mlp(
     )[0]
 
     if input_residual is not None:
-        gate_up_out = gate_up_out + torch_npu.npu_grouped_matmul(
-            x=[input_residual],
-            weight=[w1],
-            bias=None,
-            split_item=2,
-            group_list_type=group_list_type,
-            group_type=0,
-            group_list=group_list,
-        )[0]
+        gate_up_out = add_mxfp8_activation_residual(
+            gate_up_out,
+            torch_npu.npu_grouped_matmul(
+                x=[input_residual],
+                weight=[w1],
+                bias=None,
+                split_item=2,
+                group_list_type=group_list_type,
+                group_type=0,
+                group_list=group_list,
+            )[0],
+        )
 
     # MoE LoRA: only attempt injection when an adapter wraps this layer and the
     # comm method provided AllGather routing metadata (expanded_row_idx). Lazy
@@ -602,15 +606,18 @@ def unquant_apply_mlp(
     )[0]
 
     if down_residual is not None:
-        hidden_states = hidden_states + torch_npu.npu_grouped_matmul(
-            x=[down_residual],
-            weight=[w2],
-            bias=None,
-            split_item=2,
-            group_list_type=group_list_type,
-            group_type=0,
-            group_list=group_list,
-        )[0]
+        hidden_states = add_mxfp8_activation_residual(
+            hidden_states,
+            torch_npu.npu_grouped_matmul(
+                x=[down_residual],
+                weight=[w2],
+                bias=None,
+                split_item=2,
+                group_list_type=group_list_type,
+                group_type=0,
+                group_list=group_list,
+            )[0],
+        )
 
     # LoRA w2 delta: applied to the down-proj output, with the activation output
     # as the lora_a input. Reuses the per-row routing computed for w13.

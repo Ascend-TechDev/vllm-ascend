@@ -130,9 +130,14 @@ env_variables: dict[str, Callable[[], Any]] = {
     ),
     # Non-sensitive boolean, default false. Add the full floating-point activation
     # residual with a second GEMM/GMM; applies to both MXFP8 and MXFP4 fake quant.
-    "VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP": lambda: os.getenv(
-        "VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP", "false"
-    ).lower() in {"1", "true", "yes", "y", "on"},
+    "VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP": lambda: (
+        os.getenv("VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP", "false").lower() in {"1", "true", "yes", "y", "on"}
+    ),
+    # Non-sensitive float in [0, 1], default 1.0. Scale the second GEMM/GMM output;
+    # 0 disables compensation and 0.5 is half strength. Parsed before graph capture.
+    "VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP_ALPHA": lambda: float(
+        os.getenv("VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP_ALPHA", "1.0")
+    ),
     # Enable block-wise Hadamard/random-sign rotation before MXFP8 fake quant.
     "VLLM_ASCEND_QAT_MXFP8_ROTATION_ENABLE": lambda: bool(
         os.getenv("VLLM_ASCEND_QAT_MXFP8_ROTATION_ENABLE", "false").lower() in {"1", "true", "yes", "y", "on"}
