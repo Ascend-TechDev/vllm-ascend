@@ -18,6 +18,7 @@ class TestMXFP8FakeQuantRotation(unittest.TestCase):
                 "_RUNTIME_QUANT_BACKEND",
                 "_RUNTIME_ROUNDING_MODE",
                 "_RUNTIME_MXFP4_SCALE_ALG",
+                "_RUNTIME_MXFP4_SCALE_METRIC",
                 "_RUNTIME_MXFP4_MBS_ENABLE",
                 "_RUNTIME_GROUP_SIZE",
                 "_RUNTIME_ROTATION_ENABLED",
@@ -248,3 +249,81 @@ class TestMXFP8FakeQuantRotation(unittest.TestCase):
         payload, scale = fake_quant.quantize_mxfp4_tensor(tensor)
         self.assertEqual(tuple(scale.shape), (0, 3))
         self.assertEqual(fake_quant.dequantize_mxfp4_tensor(payload, scale, tensor.dtype).shape, tensor.shape)
+
+    def test_fouroversix_metric_controls_weight_but_preserves_a8(self):
+        weight = torch.tensor([1.5] * 25 + [7.5] * 7).repeat(32, 1)
+        for metric, expected_sum in [("mse", 106.0), ("mae", 79.5)]:
+            with self.subTest(metric=metric):
+                self._configure_mxfp4(
+                    "w4a8_mxfp4",
+                    VLLM_ASCEND_QAT_MXFP4_SCALE_ALG="fouroversix",
+                    VLLM_ASCEND_QAT_MXFP4_SCALE_METRIC=metric,
+                    VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE="rint",
+                    VLLM_ASCEND_QAT_MXFP8_FALLBACK_LAYERS="",
+                )
+                self.assertEqual(fake_quant.get_mxfp8_fake_quant_config().mxfp4_scale_metric, metric)
+                actual = fake_quant.fake_quant_mxfp8_weight(weight)
+                torch.testing.assert_close(actual.sum(-1), torch.full((32,), expected_sum))
+                torch.testing.assert_close(
+                    fake_quant.fake_quant_mxfp8_activation(weight),
+                    fake_quant._fake_quantize_mxfp8_tensor(weight, "rint"),
+                )
+
+    def test_fouroversix_weight_update_reselects_from_new_master_once(self):
+        self._configure_mxfp4(
+            "w4a8_mxfp4",
+            VLLM_ASCEND_QAT_MXFP4_SCALE_ALG="fouroversix",
+            VLLM_ASCEND_QAT_MXFP4_SCALE_METRIC="mae",
+            VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE="rint",
+            VLLM_ASCEND_QAT_MXFP8_FALLBACK_LAYERS="",
+        )
+        model = torch.nn.Linear(32, 32, bias=False)
+        model._mxfp8_fake_quant_enabled = True
+        fresh = torch.tensor([1.5] * 25 + [7.5] * 7).repeat(32, 1)
+        with torch.no_grad():
+            model.weight.copy_(fresh)
+        with patch.object(fake_quant, "fake_quant_mxfp8_weight", wraps=fake_quant.fake_quant_mxfp8_weight) as qdq:
+            self.assertEqual(fake_quant.apply_mxfp8_weight_fake_quant_cache(model), 1)
+            self.assertEqual(fake_quant.apply_mxfp8_weight_fake_quant_cache(model), 0)
+            self.assertEqual(qdq.call_count, 1)
+            fresh = fresh + 0.375
+            with torch.no_grad():
+                model.weight.copy_(fresh)
+            fake_quant.invalidate_mxfp8_weight_fake_quant_cache("new actor master")
+            self.assertEqual(fake_quant.apply_mxfp8_weight_fake_quant_cache(model), 1)
+            expected = fake_quant._fake_quantize_mxfp4_tensor(fresh, "rint", "fouroversix", scale_metric="mae")
+            torch.testing.assert_close(model.weight, expected)
+            self.assertEqual(fake_quant.apply_mxfp8_weight_fake_quant_cache(model), 0)
+            self.assertEqual(qdq.call_count, 2)
+
+    def test_fouroversix_rejects_unsupported_configs(self):
+        common = {
+            "VLLM_ASCEND_QAT_MXFP4_SCALE_ALG": "fouroversix",
+            "VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE": "rint",
+            "VLLM_ASCEND_QAT_MXFP8_FALLBACK_LAYERS": "",
+        }
+        for override in [
+            {"VLLM_ASCEND_QAT_MXFP4_SCALE_METRIC": "rmse"},
+            {"VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE": "hash"},
+            {"VLLM_ASCEND_QAT_MXFP8_ROTATION_ENABLE": "true"},
+            {"VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE": "true"},
+            {"VLLM_ASCEND_QAT_MXFP8_FALLBACK_LAYERS": "0-1"},
+        ]:
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                self._configure_mxfp4("w4a8_mxfp4", **(common | override))
+        with self.assertRaises(ValueError):
+            self._configure_mxfp4("w4a4_mxfp4", **common)
+
+    def test_fouroversix_transposed_moe_uses_canonical_k_blocks(self):
+        self._configure_mxfp4(
+            "w4a8_mxfp4",
+            VLLM_ASCEND_QAT_MXFP4_SCALE_ALG="fouroversix",
+            VLLM_ASCEND_QAT_MXFP4_SCALE_METRIC="mae",
+            VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE="rint",
+            VLLM_ASCEND_QAT_MXFP8_FALLBACK_LAYERS="",
+        )
+        weight = torch.randn(3, 32, 64)
+        expected = fake_quant._fake_quantize_mxfp4_tensor(
+            weight.transpose(-1, -2), "rint", "fouroversix", scale_metric="mae"
+        ).transpose(-1, -2)
+        torch.testing.assert_close(fake_quant.fake_quant_mxfp8_transposed_moe_weight(weight), expected)

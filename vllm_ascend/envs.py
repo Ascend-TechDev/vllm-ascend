@@ -121,8 +121,11 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE": lambda: os.getenv("VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE", "rint"),
     # MXFP8 fake quant group size. The current implementation requires 32.
     "VLLM_ASCEND_QAT_MXFP8_GROUP_SIZE": lambda: int(os.getenv("VLLM_ASCEND_QAT_MXFP8_GROUP_SIZE", "32")),
-    # MXFP4 shared-scale algorithm: standard (0), tfs (1), or cx (2).
+    # MXFP4 shared-scale algorithm: standard (0), tfs (1), cx (2), or fouroversix.
     "VLLM_ASCEND_QAT_MXFP4_SCALE_ALG": lambda: os.getenv("VLLM_ASCEND_QAT_MXFP4_SCALE_ALG", "standard"),
+    # Non-sensitive FourOverSix block error metric: mse (default) or mae.
+    # Parsed once at worker initialization; inactive for other algorithms.
+    "VLLM_ASCEND_QAT_MXFP4_SCALE_METRIC": lambda: os.getenv("VLLM_ASCEND_QAT_MXFP4_SCALE_METRIC", "mse"),
     # Enable the MXFP4 128-value macro-block correction used by verl QAT.
     "VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE": lambda: (
         os.getenv("VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE", "false").lower() in {"1", "true", "yes", "y", "on"}

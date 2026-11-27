@@ -25,13 +25,19 @@ from __future__ import annotations
 import json
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 from vllm.logger import logger
 
 from vllm_ascend import envs
+from vllm_ascend.quantization.mxfp4_fouroversix import (
+    ALGORITHM_VERSION,
+    normalize_mxfp4_scale_metric,
+    quantize_fouroversix,
+    validate_fouroversix_options,
+)
 from vllm_ascend.quantization.mxfp8_rotation import (
     MXFP8_ROTATION_TARGET_FPROP,
     MXFP8RotationConfig,
@@ -69,6 +75,7 @@ _MXFP4_SCALE_ALIASES = {
     "1": "tfs",
     "cx": "cx",
     "2": "cx",
+    "fouroversix": "fouroversix",
 }
 _MXFP8_FALLBACK_RANGE_RE = re.compile(r"^(\d+)(?:\s*-\s*(\d+))?$")
 _LOGGED_KEYS: set[tuple[Any, ...]] = set()
@@ -79,6 +86,7 @@ _RUNTIME_MODE = "w8a8_mxfp8"
 _RUNTIME_QUANT_BACKEND = "torch"
 _RUNTIME_ROUNDING_MODE = "rint"
 _RUNTIME_MXFP4_SCALE_ALG = "standard"
+_RUNTIME_MXFP4_SCALE_METRIC = "mse"
 _RUNTIME_MXFP4_MBS_ENABLE = False
 _RUNTIME_GROUP_SIZE = _MXFP8_BLOCK_SIZE
 _RUNTIME_ROTATION_ENABLED = False
@@ -107,6 +115,7 @@ class MXFP8FakeQuantConfig:
     fallback_layers: tuple[tuple[int, int], ...]
     fake_quant_targets: tuple[str, ...] = ("fprop",)
     mxfp4_scale_alg: str = "standard"
+    mxfp4_scale_metric: str = field(default="mse", kw_only=True)
     mxfp4_mbs_enable: bool = False
 
     @property
@@ -136,7 +145,9 @@ def normalize_mxfp4_scale_alg(scale_alg: str) -> str:
     try:
         return _MXFP4_SCALE_ALIASES[key]
     except KeyError as exc:
-        raise ValueError(f"Unsupported MXFP4 scale algorithm: {scale_alg!r}. Expected standard, tfs, or cx") from exc
+        raise ValueError(
+            f"Unsupported MXFP4 scale algorithm: {scale_alg!r}. Expected standard, tfs, cx, or fouroversix"
+        ) from exc
 
 
 def normalize_mxfp8_fake_quant_mode(mode: str) -> str:
@@ -208,6 +219,7 @@ def _read_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
     mode = normalize_mxfp8_fake_quant_mode(envs.VLLM_ASCEND_QAT_FAKE_QUANT_MODE)
     rounding_mode = normalize_mxfp8_rounding_mode(envs.VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE)
     mxfp4_scale_alg = normalize_mxfp4_scale_alg(envs.VLLM_ASCEND_QAT_MXFP4_SCALE_ALG)
+    mxfp4_scale_metric = normalize_mxfp4_scale_metric(envs.VLLM_ASCEND_QAT_MXFP4_SCALE_METRIC)
     mxfp4_mbs_enable = bool(envs.VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE)
     quant_backend = str(envs.VLLM_ASCEND_QAT_MXFP8_QUANT_BACKEND).lower()
     if quant_backend not in {"torch", "npu"}:
@@ -243,6 +255,12 @@ def _read_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
         raise ValueError("MXFP4 MBS requires an MXFP4 fake quant mode")
     if mxfp4_mbs_enable and mxfp4_scale_alg != "standard":
         raise ValueError("MXFP4 MBS currently requires mxfp4_scale_alg='standard'")
+    if mxfp4_scale_alg == "fouroversix":
+        if fallback_layers:
+            raise ValueError("FourOverSix currently requires empty fallback_layers on both actor and rollout")
+        if mode != "w4a8_mxfp4" or rotation.enable:
+            raise ValueError("MXFP4 FourOverSix currently requires W4A8 with rotation disabled")
+        validate_fouroversix_options(quant_backend, rounding_mode)
     return MXFP8FakeQuantConfig(
         enable=bool(envs.VLLM_ASCEND_QAT_FAKE_QUANT),
         mode=mode,
@@ -254,6 +272,7 @@ def _read_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
         fallback_layers=fallback_layers,
         fake_quant_targets=normalize_mxfp8_rotation_targets(envs.VLLM_ASCEND_QAT_MXFP8_FAKE_QUANT_TARGETS),
         mxfp4_scale_alg=mxfp4_scale_alg,
+        mxfp4_scale_metric=mxfp4_scale_metric,
         mxfp4_mbs_enable=mxfp4_mbs_enable,
     )
 
@@ -265,6 +284,7 @@ def initialize_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
     global _RUNTIME_QUANT_BACKEND
     global _RUNTIME_ROUNDING_MODE
     global _RUNTIME_MXFP4_SCALE_ALG
+    global _RUNTIME_MXFP4_SCALE_METRIC
     global _RUNTIME_MXFP4_MBS_ENABLE
     global _RUNTIME_GROUP_SIZE
     global _RUNTIME_ROTATION_ENABLED
@@ -281,6 +301,7 @@ def initialize_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
     _RUNTIME_QUANT_BACKEND = config.quant_backend
     _RUNTIME_ROUNDING_MODE = config.rounding_mode
     _RUNTIME_MXFP4_SCALE_ALG = config.mxfp4_scale_alg
+    _RUNTIME_MXFP4_SCALE_METRIC = config.mxfp4_scale_metric
     _RUNTIME_MXFP4_MBS_ENABLE = config.mxfp4_mbs_enable
     _RUNTIME_GROUP_SIZE = config.group_size
     _RUNTIME_ROTATION_ENABLED = is_mxfp8_rotation_target(config.rotation, MXFP8_ROTATION_TARGET_FPROP)
@@ -293,14 +314,17 @@ def initialize_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
         _RUNTIME_ROTATION_DEVICE_MATRICES = {}
     logger.warning(
         "MXFP8 rollout fake quant initialized: enable=%s, mode=%s, quant_backend=%s, rounding_mode=%s, "
-        "group_size=%s, mxfp4_scale_alg=%s, mxfp4_mbs=%s, rotation_enable=%s, rotation_targets=%s, rotation_kind=%s, "
-        "rotation_block_size=%s, rotation_seed=%s, fallback_layers=%s",
+        "group_size=%s, mxfp4_scale_alg=%s, mxfp4_scale_metric=%s, metric_active=%s, "
+        "mxfp4_mbs=%s, rotation_enable=%s, rotation_targets=%s, rotation_kind=%s, "
+        "rotation_block_size=%s, rotation_seed=%s, fallback_layers=%s, algorithm_version=%s, quantizer_module=%s",
         config.enable,
         config.mode,
         config.quant_backend,
         config.rounding_mode,
         config.group_size,
         config.mxfp4_scale_alg,
+        config.mxfp4_scale_metric,
+        config.mxfp4_scale_alg == "fouroversix",
         config.mxfp4_mbs_enable,
         config.rotation.enable,
         config.rotation.targets,
@@ -308,6 +332,8 @@ def initialize_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
         config.rotation.block_size,
         config.rotation.seed,
         config.fallback_layers,
+        ALGORITHM_VERSION if config.mxfp4_scale_alg == "fouroversix" else "legacy",
+        __file__,
     )
     return config
 
@@ -324,6 +350,7 @@ def get_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
         fallback_layers=_RUNTIME_FALLBACK_LAYERS,
         fake_quant_targets=_RUNTIME_FAKE_QUANT_TARGETS,
         mxfp4_scale_alg=_RUNTIME_MXFP4_SCALE_ALG,
+        mxfp4_scale_metric=_RUNTIME_MXFP4_SCALE_METRIC,
         mxfp4_mbs_enable=_RUNTIME_MXFP4_MBS_ENABLE,
     )
 
@@ -489,6 +516,8 @@ def quantize_mxfp4_tensor(
     quant_backend: str = "torch",
     rounding_mode: str = "rint",
     scale_alg: str = "standard",
+    *,
+    scale_metric: str = "mse",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """MXFP4 E2M1 payload and biased E8M0 exponents, both stored in FP32.
 
@@ -501,6 +530,12 @@ def quantize_mxfp4_tensor(
         raise ValueError("MXFP4 fake quantization requires quant_backend='torch'")
     rounding_mode = normalize_mxfp8_rounding_mode(rounding_mode)
     scale_alg = normalize_mxfp4_scale_alg(scale_alg)
+    scale_metric = normalize_mxfp4_scale_metric(scale_metric)
+    if scale_alg == "fouroversix":
+        validate_fouroversix_options(quant_backend, rounding_mode)
+        blocks = tensor.float().reshape(tensor.shape[0], tensor.shape[1] // _MXFP8_BLOCK_SIZE, _MXFP8_BLOCK_SIZE)
+        payload, scale = quantize_fouroversix(blocks, scale_metric)
+        return payload.reshape_as(tensor), scale
     blocked = tensor.to(torch.float32).reshape(
         tensor.shape[0], tensor.shape[-1] // _MXFP8_BLOCK_SIZE, _MXFP8_BLOCK_SIZE
     )
@@ -544,7 +579,12 @@ def dequantize_mxfp4_tensor(
 
 
 def _fake_quantize_mxfp4_tensor(
-    tensor: torch.Tensor, rounding_mode: str, scale_alg: str = "standard", mbs_enable: bool = False
+    tensor: torch.Tensor,
+    rounding_mode: str,
+    scale_alg: str = "standard",
+    mbs_enable: bool = False,
+    *,
+    scale_metric: str = "mse",
 ) -> torch.Tensor:
     original_shape = tensor.shape
     original_dtype = tensor.dtype
@@ -554,7 +594,9 @@ def _fake_quantize_mxfp4_tensor(
             raise ValueError("MXFP4 MBS currently requires mxfp4_scale_alg='standard'")
         tensor, correction = _apply_mxfp4_mbs_correction(tensor)
     tensor_2d = tensor.reshape(-1, tensor.shape[-1])
-    payload, scale = quantize_mxfp4_tensor(tensor_2d, rounding_mode=rounding_mode, scale_alg=scale_alg)
+    payload, scale = quantize_mxfp4_tensor(
+        tensor_2d, rounding_mode=rounding_mode, scale_alg=scale_alg, scale_metric=scale_metric
+    )
     result = dequantize_mxfp4_tensor(payload, scale, original_dtype, scale_alg=scale_alg).reshape(original_shape)
     if correction is not None:
         result = _undo_mxfp4_mbs_correction(result, correction)
@@ -669,7 +711,11 @@ def fake_quant_mxfp8_weight(tensor: torch.Tensor) -> torch.Tensor:
         return tensor
     if _RUNTIME_MODE in {"w4a8_mxfp4", "w4a4_mxfp4"}:
         return _fake_quantize_mxfp4_tensor(
-            tensor, _RUNTIME_ROUNDING_MODE, _RUNTIME_MXFP4_SCALE_ALG, _RUNTIME_MXFP4_MBS_ENABLE
+            tensor,
+            _RUNTIME_ROUNDING_MODE,
+            _RUNTIME_MXFP4_SCALE_ALG,
+            _RUNTIME_MXFP4_MBS_ENABLE,
+            scale_metric=_RUNTIME_MXFP4_SCALE_METRIC,
         )
     return _fake_quantize_mxfp8_tensor(tensor, _RUNTIME_ROUNDING_MODE)
 
