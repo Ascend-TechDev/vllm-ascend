@@ -35,3 +35,33 @@ normal project dependencies. Tests cover format dispatch, E2M1 boundaries,
 rotation, MoE transpose/cache refresh, fallback, and backward-only targets.
 Offline development checked syntax/lint and numerical formulas; torch/NPU,
 graph capture, end-to-end rollout, and RL accuracy still require server testing.
+
+## Quantized activation-residual compensation
+
+`VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP` enables rollout forward
+compensation (RF), default false. Its `_ALPHA` coefficient defaults to 1 and
+must be in [0, 1]; zero disables the extra branch. With rotated activation Ar,
+the path computes `Aq = QDQ(Ar)`, `Rq = QDQ(Ar - Aq)`, and
+`Y = GEMM(Aq, Wq) + alpha * GEMM(Rq, Wq)` (bias only on the main product).
+MoE uses the same construction at both gate/up and down GMM boundaries,
+preserving the intermediate nonlinearity and routing scales.
+
+Rq uses independent 32-element block scales, MXFP8 for W4A8 or MXFP4 for W4A4,
+and the existing activation rounding/settings. Do not rotate R again or reuse
+A's scales. Both products use the same cached Wq. Alpha scales the second
+product after quantization; it does not select or quantize only half the values.
+A positive-alpha zero residual still executes the second product.
+
+This replaces the previous unquantized floating residual. Even alpha=1 retains
+second-pass quantization error. Separate new experiment directories from old
+float-residual runs and record both repository SHAs. QDQ returns the original
+floating dtype; it does not make the GEMM/GMM a native low-bit kernel.
+
+```bash
+python -m pytest -q tests/ut/quantization/test_activation_residual_cpu.py
+python benchmarks/benchmark_activation_residual.py --alpha 0.5
+```
+
+The benchmark checks the quantized-residual reference at alpha=1 separately
+from timing the selected alpha. Native NPU execution, graph/TP paths, and model
+quality require server validation.

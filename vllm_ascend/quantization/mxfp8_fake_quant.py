@@ -729,17 +729,18 @@ def fake_quant_mxfp8_activation(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def prepare_mxfp8_activation(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Return Aq and, when enabled, the full Ar-Aq residual in the same dtype.
+    """Return Aq and, when enabled, QDQ(Ar-Aq) in the same floating dtype.
 
-    Ar is the rotated input when rotation is enabled. The residual is neither
-    quantized nor selected, and is retained even when all its values are zero.
+    Ar is the rotated input when rotation is enabled. Requantize the residual
+    with independent block scales and the activation format (MXFP8 for W4A8),
+    without rotating it again. Retain the branch even when all values are zero.
     Callers use the same cached Wq for both independent matrix multiplications.
     """
     if not _RUNTIME_FAKE_QUANT_ENABLED:
         return tensor, None
     activation = _maybe_rotate(tensor)
     quantized = _fake_quantize_activation(activation)
-    residual = activation - quantized if is_mxfp8_activation_residual_enabled() else None
+    residual = _fake_quantize_activation(activation - quantized) if is_mxfp8_activation_residual_enabled() else None
     return quantized, residual
 
 

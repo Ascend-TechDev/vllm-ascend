@@ -1,4 +1,4 @@
-"""Measure rollout A-only full compensation with real NPU GEMM/GMM entry points.
+"""Measure quantized A-residual compensation with real NPU GEMM/GMM entry points.
 
 Run in the installed vLLM-Ascend environment on A2, for example:
 python benchmarks/benchmark_activation_residual.py --tokens 128 --hidden 1024 --intermediate 1024
@@ -23,6 +23,7 @@ import torch_npu
 from vllm_ascend.ops.fused_moe.moe_mlp import unquant_apply_mlp
 from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 from vllm_ascend.quantization.mxfp8_fake_quant import (
+    _fake_quantize_mxfp8_tensor,
     _maybe_rotate,
     fake_quant_mxfp8_transposed_moe_weight,
     fake_quant_mxfp8_weight,
@@ -142,19 +143,25 @@ def main() -> None:
                     **measure(function, args.warmup, args.iterations),
                 }
             )
-    # Keep the existing full-strength algebra check separate from the selected
-    # performance coefficient; partial compensation intentionally retains A error.
+    # Check the requantized-residual formula separately from the timing alpha.
+    # Alpha=1 now retains the second quantization error; it does not recover A.
     configure(True, args.rotation)
-    expected_dense = torch.nn.functional.linear(_maybe_rotate(x), w)
+
+    def reconstructed_activation(tensor):
+        values = _maybe_rotate(tensor)
+        aq = _fake_quantize_mxfp8_tensor(values, "rint")
+        return aq + _fake_quantize_mxfp8_tensor(values - aq, "rint")
+
+    expected_dense = torch.nn.functional.linear(reconstructed_activation(x), w)
     gate_up = torch_npu.npu_grouped_matmul(
-        [_maybe_rotate(x)],
+        [reconstructed_activation(x)],
         [w1],
         group_list=counts,
         group_list_type=1,
         split_item=2,
         group_type=0,
     )[0]
-    middle = _maybe_rotate(torch_npu.npu_swiglu(gate_up)) * scales
+    middle = reconstructed_activation(torch_npu.npu_swiglu(gate_up)) * scales
     expected_moe = torch_npu.npu_grouped_matmul(
         [middle],
         [w2],
@@ -173,7 +180,8 @@ def main() -> None:
             {
                 "configuration": vars(args),
                 "measurements": rows,
-                "full_strength_vs_A_times_Wq_relative_l2": errors,
+                "quantized_residual_reference_relative_l2": errors,
+                "residual_algorithm": "Aq + alpha * QDQ_MXFP8(A_rotated - Aq)",
                 "scope": "operator fake quant only; no routing, TP, graph capture, or training",
             },
             indent=2,

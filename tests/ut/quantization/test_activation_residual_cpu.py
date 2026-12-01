@@ -51,6 +51,12 @@ def cpu_grouped_matmul(*, x, weight, bias=None, group_list, group_list_type, **k
 
 
 class TestActivationResidualCPU(unittest.TestCase):
+    @staticmethod
+    def reconstructed_activation(tensor):
+        values = fake_quant._maybe_rotate(tensor)
+        aq = fake_quant._fake_quantize_mxfp8_tensor(values, "rint")
+        return aq + fake_quant._fake_quantize_mxfp8_tensor(values - aq, "rint")
+
     def setUp(self):
         self.state = {name: value for name, value in vars(fake_quant).items() if name.startswith("_RUNTIME_")}
         torch.manual_seed(71)
@@ -119,7 +125,8 @@ class TestActivationResidualCPU(unittest.TestCase):
                     result = self.dense_apply()(None, layer, activation, bias)
                 self.assertEqual(gemm.call_count, 1 if alpha == 0 else 2)
                 aq = fake_quant.fake_quant_mxfp8_activation(activation)
-                expected = F.linear((1 - alpha) * aq + alpha * activation, weight, bias)
+                rq = fake_quant._fake_quantize_mxfp8_tensor(activation - aq, "rint")
+                expected = F.linear(aq + alpha * rq, weight, bias)
                 torch.testing.assert_close(result, expected, rtol=2e-5, atol=2e-5)
                 self.assertEqual(fake_quant.get_mxfp8_fake_quant_config().activation_residual_fprop_alpha, alpha)
 
@@ -143,7 +150,7 @@ class TestActivationResidualCPU(unittest.TestCase):
                 self.assertEqual(gmm.call_count, 2 if alpha == 0 else 4)
                 aq = fake_quant.fake_quant_mxfp8_activation(x)
                 gate, up = cpu_grouped_matmul(
-                    x=[(1 - alpha) * aq + alpha * x],
+                    x=[aq + alpha * fake_quant._fake_quantize_mxfp8_tensor(x - aq, "rint")],
                     weight=[w1],
                     group_list=groups,
                     group_list_type=1,
@@ -151,14 +158,14 @@ class TestActivationResidualCPU(unittest.TestCase):
                 middle = F.silu(gate) * up
                 mq = fake_quant.fake_quant_mxfp8_activation(middle)
                 expected = cpu_grouped_matmul(
-                    x=[((1 - alpha) * mq + alpha * middle) * scales],
+                    x=[(mq + alpha * fake_quant._fake_quantize_mxfp8_tensor(middle - mq, "rint")) * scales],
                     weight=[w2],
                     group_list=groups,
                     group_list_type=1,
                 )[0]
                 torch.testing.assert_close(result, expected, rtol=3e-5, atol=3e-5)
 
-    def test_residual_is_full_and_uses_rotated_coordinates(self):
+    def test_residual_is_requantized_with_independent_scales_in_rotated_coordinates(self):
         for rotation in ("false", "true"):
             with self.subTest(rotation=rotation):
                 self.configure(VLLM_ASCEND_QAT_MXFP8_ROTATION_ENABLE=rotation)
@@ -166,7 +173,10 @@ class TestActivationResidualCPU(unittest.TestCase):
                 quantized, residual = fake_quant.prepare_mxfp8_activation(activation)
                 self.assertIsNotNone(residual)
                 torch.testing.assert_close(quantized, fake_quant.fake_quant_mxfp8_activation(activation))
-                torch.testing.assert_close(residual, fake_quant._maybe_rotate(activation) - quantized)
+                raw_residual = fake_quant._maybe_rotate(activation) - quantized
+                expected = fake_quant._fake_quantize_mxfp8_tensor(raw_residual, "rint")
+                torch.testing.assert_close(residual, expected, rtol=0, atol=0)
+                self.assertFalse(torch.equal(residual, raw_residual))
                 self.assertEqual(residual.dtype, activation.dtype)
         for dtype in (torch.float16, torch.bfloat16):
             self.configure()
@@ -207,7 +217,9 @@ class TestActivationResidualCPU(unittest.TestCase):
                 layer = SimpleNamespace(weight=quantized_weight, _mxfp8_fake_quant_enabled=True)
                 with patch.object(torch.ops.vllm, "unquantized_gemm", side_effect=F.linear, create=True) as gemm:
                     result = apply(None, layer, activation, bias)
-                expected = F.linear(fake_quant._maybe_rotate(activation), quantized_weight, bias)
+                aq = fake_quant.fake_quant_mxfp8_activation(activation)
+                rq = fake_quant._fake_quantize_mxfp8_tensor(fake_quant._maybe_rotate(activation) - aq, "rint")
+                expected = F.linear(aq + rq, quantized_weight, bias)
                 torch.testing.assert_close(result, expected, atol=3e-5, rtol=1e-5)
                 self.assertFalse(torch.allclose(result, F.linear(activation, weight, bias)))
                 self.assertEqual(gemm.call_count, 2)
@@ -287,14 +299,14 @@ class TestActivationResidualCPU(unittest.TestCase):
                         fake_quant_enabled=True,
                     )
                     gate_up = cpu_grouped_matmul(
-                        x=[fake_quant._maybe_rotate(activation)],
+                        x=[self.reconstructed_activation(activation)],
                         weight=[w1],
                         bias=[bias1],
                         group_list=groups,
                         group_list_type=list_type,
                     )[0]
                     gate, up = gate_up.chunk(2, dim=-1)
-                    down_input = fake_quant._maybe_rotate(F.silu(gate) * up) * scales
+                    down_input = self.reconstructed_activation(F.silu(gate) * up) * scales
                     expected = cpu_grouped_matmul(
                         x=[down_input],
                         weight=[w2],
