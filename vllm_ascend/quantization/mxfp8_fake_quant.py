@@ -241,8 +241,6 @@ def _read_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
         raise ValueError("MXFP4 fake quantization requires quant_backend='torch'")
     if mxfp4_mbs_enable and mode not in {"w4a8_mxfp4", "w4a4_mxfp4"}:
         raise ValueError("MXFP4 MBS requires an MXFP4 fake quant mode")
-    if mxfp4_mbs_enable and mxfp4_scale_alg != "standard":
-        raise ValueError("MXFP4 MBS currently requires mxfp4_scale_alg='standard'")
     return MXFP8FakeQuantConfig(
         enable=bool(envs.VLLM_ASCEND_QAT_FAKE_QUANT),
         mode=mode,
@@ -550,8 +548,6 @@ def _fake_quantize_mxfp4_tensor(
     original_dtype = tensor.dtype
     correction = None
     if mbs_enable:
-        if normalize_mxfp4_scale_alg(scale_alg) != "standard":
-            raise ValueError("MXFP4 MBS currently requires mxfp4_scale_alg='standard'")
         tensor, correction = _apply_mxfp4_mbs_correction(tensor)
     tensor_2d = tensor.reshape(-1, tensor.shape[-1])
     payload, scale = quantize_mxfp4_tensor(tensor_2d, rounding_mode=rounding_mode, scale_alg=scale_alg)
@@ -574,6 +570,8 @@ def _apply_mxfp4_mbs_correction(tensor: torch.Tensor) -> tuple[torch.Tensor, tor
     macroblocks = values.reshape(-1, _MXFP4_MBS_MACROBLOCK_SIZE)
     amax = macroblocks.abs().amax(dim=-1)
     safe_amax = torch.where(amax == 0, torch.ones_like(amax), amax)
+    # Keep the MBS correction tied to E2M1's representable maximum (6).
+    # The selected standard/TFS/CX exponent is computed after this correction.
     inverse_scale = _MXFP4_MAX_NORM / safe_amax
     mantissa_mask = (1 << _MXFP4_MBS_MANTISSA_BITS) - 1
     mantissa = torch.bitwise_and(inverse_scale.contiguous().view(torch.int32).to(torch.int64), mantissa_mask)
