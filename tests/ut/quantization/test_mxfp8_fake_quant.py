@@ -320,6 +320,40 @@ class TestMXFP8FakeQuantRotation(unittest.TestCase):
         with self.assertRaises(ValueError):
             fake_quant.quantize_mxfp4_tensor(torch.zeros(2, 31))
 
+    def test_w4a4_mbs_activation_compiles_without_npu_cpu_fallback(self):
+        for scale_alg, dtype in product(("standard", "tfs", "cx"), (torch.float32, torch.bfloat16)):
+            with self.subTest(scale_alg=scale_alg, dtype=dtype):
+                self._configure_mxfp4(
+                    "w4a4_mxfp4",
+                    VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE="true",
+                    VLLM_ASCEND_QAT_MXFP4_SCALE_ALG=scale_alg,
+                    VLLM_ASCEND_QAT_MXFP8_ROUNDING_MODE="rint",
+                )
+                tensor = torch.linspace(-3.8, 4.0, 288).to(dtype).reshape(3, 96)
+                expected = fake_quant.fake_quant_mxfp8_activation(tensor)
+                # The old MBS path uses an unsupported NPU right shift. Its
+                # CPU fallback copies tensors during GLOBAL graph capture.
+                with patch("torch.bitwise_right_shift", side_effect=RuntimeError("CPU fallback during capture")):
+                    actual = fake_quant.fake_quant_mxfp8_activation(tensor)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+                graphs = []
+
+                def backend(graph_module, example_inputs, graphs=graphs):
+                    graphs.append(graph_module)
+                    return graph_module.forward
+
+                compiled = torch.compile(fake_quant.fake_quant_mxfp8_activation, backend=backend, fullgraph=True)
+                torch.testing.assert_close(compiled(tensor), expected, rtol=0, atol=0)
+                # Replay must use the current activation, rather than a cached
+                # correction from the warmup/capture input.
+                updated = tensor * 0.7
+                torch.testing.assert_close(
+                    compiled(updated), fake_quant.fake_quant_mxfp8_activation(updated), rtol=0, atol=0
+                )
+                self.assertEqual(len(graphs), 1)
+                self.assertFalse(any("bitwise_right_shift" in str(node.target) for node in graphs[0].graph.nodes))
+
     def test_mxfp4_handles_empty_token_rows(self):
         tensor = torch.empty(0, 96)
         payload, scale = fake_quant.quantize_mxfp4_tensor(tensor)
