@@ -124,6 +124,7 @@ env_variables: dict[str, Callable[[], Any]] = {
     # MXFP4 shared-scale algorithm: standard (0), tfs (1), or cx (2).
     "VLLM_ASCEND_QAT_MXFP4_SCALE_ALG": lambda: os.getenv("VLLM_ASCEND_QAT_MXFP4_SCALE_ALG", "standard"),
     # Enable the MXFP4 128-value macro-block correction used by verl QAT.
+    # Supports standard, tfs, and cx shared-scale algorithms.
     "VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE": lambda: (
         os.getenv("VLLM_ASCEND_QAT_MXFP4_MBS_ENABLE", "false").lower() in {"1", "true", "yes", "y", "on"}
     ),
