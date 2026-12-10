@@ -26,6 +26,8 @@ import json
 import re
 import threading
 from dataclasses import dataclass
+from math import isfinite
+from numbers import Real
 from typing import Any
 
 import torch
@@ -108,10 +110,22 @@ class MXFP8FakeQuantConfig:
     fake_quant_targets: tuple[str, ...] = ("fprop",)
     mxfp4_scale_alg: str = "standard"
     mxfp4_mbs_enable: bool = False
+    activation_residual_fprop: bool = False
+    activation_residual_fprop_alpha: float = 1.0
+
+    def __post_init__(self):
+        alpha = self.activation_residual_fprop_alpha
+        if isinstance(alpha, bool) or not isinstance(alpha, Real) or not isfinite(alpha) or not 0 <= alpha <= 1:
+            raise ValueError(f"activation_residual_fprop_alpha must be a finite real number in [0, 1], got {alpha!r}")
 
     @property
     def quantize_activation(self) -> bool:
         return self.mode != "w8a16_mxfp8"
+
+
+# Store the parsed immutable configuration once, before graph capture. Forward
+# paths must not read the environment or create mutable configuration caches.
+_RUNTIME_CONFIG: MXFP8FakeQuantConfig | None = None
 
 
 def _log_once(key: tuple[Any, ...], message: str, *args):
@@ -254,6 +268,8 @@ def _read_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
         fallback_layers=fallback_layers,
         fake_quant_targets=normalize_mxfp8_rotation_targets(envs.VLLM_ASCEND_QAT_MXFP8_FAKE_QUANT_TARGETS),
         mxfp4_scale_alg=mxfp4_scale_alg,
+        activation_residual_fprop=bool(envs.VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP),
+        activation_residual_fprop_alpha=envs.VLLM_ASCEND_QAT_MXFP8_ACTIVATION_RESIDUAL_FPROP_ALPHA,
         mxfp4_mbs_enable=mxfp4_mbs_enable,
     )
 
@@ -274,8 +290,10 @@ def initialize_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
     global _RUNTIME_IGNORE_PATTERNS
     global _RUNTIME_FALLBACK_LAYERS
     global _RUNTIME_FAKE_QUANT_TARGETS
+    global _RUNTIME_CONFIG
 
     config = _read_mxfp8_fake_quant_config()
+    _RUNTIME_CONFIG = config
     _RUNTIME_FAKE_QUANT_ENABLED = config.enable
     _RUNTIME_MODE = config.mode
     _RUNTIME_QUANT_BACKEND = config.quant_backend
@@ -294,7 +312,8 @@ def initialize_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
     logger.warning(
         "MXFP8 rollout fake quant initialized: enable=%s, mode=%s, quant_backend=%s, rounding_mode=%s, "
         "group_size=%s, mxfp4_scale_alg=%s, mxfp4_mbs=%s, rotation_enable=%s, rotation_targets=%s, rotation_kind=%s, "
-        "rotation_block_size=%s, rotation_seed=%s, fallback_layers=%s",
+        "rotation_block_size=%s, rotation_seed=%s, fallback_layers=%s, activation_residual_fprop=%s, "
+        "activation_residual_fprop_alpha=%s",
         config.enable,
         config.mode,
         config.quant_backend,
@@ -308,6 +327,8 @@ def initialize_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
         config.rotation.block_size,
         config.rotation.seed,
         config.fallback_layers,
+        config.activation_residual_fprop,
+        config.activation_residual_fprop_alpha,
     )
     return config
 
@@ -324,12 +345,30 @@ def get_mxfp8_fake_quant_config() -> MXFP8FakeQuantConfig:
         fallback_layers=_RUNTIME_FALLBACK_LAYERS,
         fake_quant_targets=_RUNTIME_FAKE_QUANT_TARGETS,
         mxfp4_scale_alg=_RUNTIME_MXFP4_SCALE_ALG,
+        activation_residual_fprop=bool(_RUNTIME_CONFIG and _RUNTIME_CONFIG.activation_residual_fprop),
+        activation_residual_fprop_alpha=_RUNTIME_CONFIG.activation_residual_fprop_alpha if _RUNTIME_CONFIG else 1.0,
         mxfp4_mbs_enable=_RUNTIME_MXFP4_MBS_ENABLE,
     )
 
 
 def is_mxfp8_fake_quant_enabled() -> bool:
     return _RUNTIME_FAKE_QUANT_ENABLED
+
+
+def is_mxfp8_activation_residual_enabled() -> bool:
+    """Whether Fprop uses a positive-strength activation residual branch.
+
+    This switch is independent of the QDQ targets: if Fprop QDQ is disabled,
+    Ar-Aq is zero and callers still execute the extra matrix multiplication.
+    W8A16 has no activation quantization and is outside the compensated modes.
+    """
+    return bool(
+        _RUNTIME_FAKE_QUANT_ENABLED
+        and _RUNTIME_CONFIG
+        and _RUNTIME_CONFIG.activation_residual_fprop
+        and _RUNTIME_CONFIG.activation_residual_fprop_alpha > 0
+        and _RUNTIME_MODE != "w8a16_mxfp8"
+    )
 
 
 def invalidate_mxfp8_weight_fake_quant_cache(reason: str | None = None):
@@ -674,15 +713,43 @@ def fake_quant_mxfp8_weight(tensor: torch.Tensor) -> torch.Tensor:
     return _fake_quantize_mxfp8_tensor(tensor, _RUNTIME_ROUNDING_MODE)
 
 
-def fake_quant_mxfp8_activation(tensor: torch.Tensor) -> torch.Tensor:
-    if not _RUNTIME_FAKE_QUANT_ENABLED:
-        return tensor
-    tensor = _maybe_rotate(tensor)
+def _fake_quantize_activation(tensor: torch.Tensor) -> torch.Tensor:
+    """Quantize an activation already expressed in the weight's coordinates."""
     if _RUNTIME_MODE == "w8a16_mxfp8" or "fprop" not in _RUNTIME_FAKE_QUANT_TARGETS:
         return tensor
     if _RUNTIME_MODE == "w4a4_mxfp4":
         return _fake_quantize_mxfp4_tensor(tensor, "rint", _RUNTIME_MXFP4_SCALE_ALG, _RUNTIME_MXFP4_MBS_ENABLE)
     return _fake_quantize_mxfp8_tensor(tensor, "rint")
+
+
+def fake_quant_mxfp8_activation(tensor: torch.Tensor) -> torch.Tensor:
+    if not _RUNTIME_FAKE_QUANT_ENABLED:
+        return tensor
+    return _fake_quantize_activation(_maybe_rotate(tensor))
+
+
+def prepare_mxfp8_activation(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return Aq and, when enabled, QDQ(Ar-Aq) in the same floating dtype.
+
+    Ar is the rotated input when rotation is enabled. Requantize the residual
+    with independent block scales and the activation format (MXFP8 for W4A8),
+    without rotating it again. Retain the branch even when all values are zero.
+    Callers use the same cached Wq for both independent matrix multiplications.
+    """
+    if not _RUNTIME_FAKE_QUANT_ENABLED:
+        return tensor, None
+    activation = _maybe_rotate(tensor)
+    quantized = _fake_quantize_activation(activation)
+    residual = _fake_quantize_activation(activation - quantized) if is_mxfp8_activation_residual_enabled() else None
+    return quantized, residual
+
+
+def add_mxfp8_activation_residual(output: torch.Tensor, correction: torch.Tensor) -> torch.Tensor:
+    """Blend the second product, leaving residual operands and main QDQ intact."""
+    alpha = _RUNTIME_CONFIG.activation_residual_fprop_alpha if _RUNTIME_CONFIG else 1.0
+    if alpha != 1.0:
+        correction = correction * alpha
+    return output + correction
 
 
 def fake_quant_mxfp8_transposed_moe_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -821,6 +888,9 @@ __all__ = [
     "ensure_mxfp8_linear_weight_fake_quantized",
     "ensure_mxfp8_moe_weight_fake_quantized",
     "fake_quant_mxfp8_activation",
+    "prepare_mxfp8_activation",
+    "add_mxfp8_activation_residual",
+    "is_mxfp8_activation_residual_enabled",
     "fake_quant_mxfp8_transposed_moe_weight",
     "fake_quant_mxfp8_transposed_moe_weight_list",
     "fake_quant_mxfp8_weight",
